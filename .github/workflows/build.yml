@@ -130,47 +130,37 @@ jobs:
                   return d;
               }
 
+              static AlertDialog menu;
+
+              static void dismiss() {
+                  if (menu != null) menu.dismiss();
+                  menu = null;
+              }
+
               static View build(Context c) {
                   PackageManager pm = c.getPackageManager();
+                  SharedPreferences prefs = c.getSharedPreferences("layout", 0);
                   SharedPreferences pins = c.getSharedPreferences("pins", 0);
-                  Map<String, Intent> apps = new HashMap<>();
-                  Map<String, String> names = new HashMap<>();
-                  Map<String, Drawable> art = new HashMap<>();
-                  Set<String> wide = new HashSet<>();
+                  Map<String, ResolveInfo> apps = new HashMap<>();
+                  Map<String, String> cats = new HashMap<>();
                   for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER})
                       for (ResolveInfo r : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(cat), 0)) {
                           String p = r.activityInfo.packageName;
                           if (p.equals(c.getPackageName()) || apps.containsKey(p)) continue;
-                          apps.put(p, new Intent(Intent.ACTION_MAIN).addCategory(cat)
-                              .setClassName(p, r.activityInfo.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                          names.put(p, r.loadLabel(pm).toString());
-                          Drawable banner = r.activityInfo.loadBanner(pm);
-                          if (banner != null) wide.add(p);
-                          art.put(p, banner != null ? banner : r.activityInfo.loadIcon(pm));
+                          apps.put(p, r);
+                          cats.put(p, cat);
                       }
                   List<String> order = new ArrayList<>(apps.keySet());
-                  order.sort((a, b) -> names.get(a).compareToIgnoreCase(names.get(b)));
-                  List<String> top = new ArrayList<>();
-                  SharedPreferences hidden = c.getSharedPreferences("hidden", 0);
-                  if (!editing) order.removeIf(p -> hidden.getBoolean(p, false));
-                  for (String p : order) if (pins.getBoolean(p, false) && top.size() < 5) top.add(p);
-                  if (top.isEmpty()) top.addAll(order.subList(0, Math.min(5, order.size())));
-                  order.removeAll(top);
-
-                  apps.put("settings", new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                      .setClassName("com.amazon.tv.launcher", "com.amazon.tv.launcher.ui.MainSettingsActivity"));
-                  names.put("settings", "Settings");
-                  art.put("settings", c.getDrawable(android.R.drawable.ic_menu_preferences));
-                  apps.put("amazon", new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                      .setPackage("com.amazon.tv.launcher").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                  names.put("amazon", "Amazon Home");
-                  art.put("amazon", c.getDrawable(android.R.drawable.ic_menu_view));
-                  order.add("settings");
-                  order.add("amazon");
-                  apps.put("edit", new Intent());
-                  names.put("edit", editing ? "Done" : "Edit apps");
-                  art.put("edit", c.getDrawable(android.R.drawable.ic_menu_edit));
-                  order.add("edit");
+                  order.sort((x, y) -> {
+                      int pin = Boolean.compare(pins.getBoolean(y, false), pins.getBoolean(x, false));
+                      return pin != 0 ? pin : apps.get(x).loadLabel(pm).toString()
+                          .compareToIgnoreCase(apps.get(y).loadLabel(pm).toString());
+                  });
+                  // Saved positions first; newly installed apps go on the end
+                  List<String> saved = new ArrayList<>(Arrays.asList(prefs.getString("order", "").split(",")));
+                  saved.retainAll(apps.keySet());
+                  order.removeAll(saved);
+                  order.addAll(0, saved);
 
                   ScrollView scroll = new ScrollView(c);
                   scroll.setBackground(wallpaper(c));
@@ -179,17 +169,16 @@ jobs:
                   page.setOrientation(LinearLayout.VERTICAL);
                   page.setPadding(dp(c, 40), dp(c, 24), dp(c, 40), dp(c, 40));
                   page.setClipChildren(false);
-                  TextClock clock = new TextClock(c);
-                  clock.setFormat12Hour("h:mm a");
-                  clock.setFormat24Hour("HH:mm");
-                  clock.setTextSize(18);
-                  clock.setTextColor(0xCCFFFFFF);
-                  
                   TextClock date = new TextClock(c);
                   date.setFormat12Hour("EEEE d MMMM");
                   date.setFormat24Hour("EEEE d MMMM");
-                  date.setTextSize(18);
-                  date.setTextColor(0xCCFFFFFF);
+                  TextClock clock = new TextClock(c);
+                  clock.setFormat12Hour("h:mm a");
+                  clock.setFormat24Hour("HH:mm");
+                  for (TextClock t : new TextClock[]{date, clock}) {
+                      t.setTextSize(18);
+                      t.setTextColor(0xCCFFFFFF);
+                  }
                   LinearLayout bar = new LinearLayout(c);
                   bar.addView(date, new LinearLayout.LayoutParams(0, -2, 1));
                   bar.addView(clock, new LinearLayout.LayoutParams(-2, -2));
@@ -204,9 +193,129 @@ jobs:
                   page.addView(rest);
                   scroll.addView(page);
 
-                  for (String p : top) tile(c, dock, p, names.get(p), art.get(p), wide.contains(p), apps.get(p));
-                  for (String p : order) tile(c, rest, p, names.get(p), art.get(p), wide.contains(p), apps.get(p));
+                  Map<String, View> boxes = new HashMap<>();
+                  List<View> fixed = new ArrayList<>();
+                  Runnable place = () -> {
+                      dock.removeAllViews();
+                      rest.removeAllViews();
+                      SharedPreferences hidden = c.getSharedPreferences("hidden", 0);
+                      for (String p : order)
+                          if (editing || !hidden.getBoolean(p, false))
+                              (dock.getChildCount() < 5 ? dock : rest).addView(boxes.get(p));
+                      for (View v : fixed) rest.addView(v);
+                  };
+                  for (String p : order) {
+                      ResolveInfo r = apps.get(p);
+                      Drawable banner = r.activityInfo.loadBanner(pm);
+                      Intent i = new Intent(Intent.ACTION_MAIN).addCategory(cats.get(p))
+                          .setClassName(p, r.activityInfo.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      boxes.put(p, tile(c, p, r.loadLabel(pm).toString(),
+                          banner != null ? banner : r.activityInfo.loadIcon(pm), banner != null, i, order, place));
+                  }
+                  fixed.add(tile(c, "settings", "Settings", c.getDrawable(android.R.drawable.ic_menu_preferences), false,
+                      new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                          .setClassName(HomeService.AMAZON, HomeService.AMAZON + ".ui.MainSettingsActivity"), null, place));
+                  fixed.add(tile(c, "amazon", "Amazon Home", c.getDrawable(android.R.drawable.ic_menu_view), false,
+                      new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                          .setPackage(HomeService.AMAZON).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), null, place));
+                  fixed.add(tile(c, "edit", editing ? "Done" : "Hidden apps",
+                      c.getDrawable(android.R.drawable.ic_menu_edit), false, new Intent(), null, place));
+                  place.run();
                   return scroll;
+              }
+
+              static View tile(Context c, String key, String name, Drawable art, boolean wide, Intent i,
+                      List<String> order, Runnable place) {
+                  LinearLayout box = new LinearLayout(c);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setClipChildren(false);
+                  box.setFocusable(true);
+                  ImageView img = new ImageView(c);
+                  img.setBackground(round(c, 0xFF2A2A36, 12));
+                  img.setClipToOutline(true);
+                  img.setScaleType(wide ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
+                  if (!wide) img.setPadding(dp(c, 16), dp(c, 16), dp(c, 16), dp(c, 16));
+                  img.setImageDrawable(art);
+                  box.addView(img, new LinearLayout.LayoutParams(dp(c, 156), dp(c, 88)));
+                  TextView t = new TextView(c);
+                  t.setText(name);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(13);
+                  t.setSingleLine(true);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(0, dp(c, 8), 0, 0);
+                  t.setAlpha(0);
+                  box.addView(t, new LinearLayout.LayoutParams(dp(c, 156), -2));
+                  GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+                  lp.setMargins(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
+                  box.setLayoutParams(lp);
+                  box.setOnFocusChangeListener((v, on) -> {
+                      img.animate().scaleX(on ? 1.12f : 1).scaleY(on ? 1.12f : 1)
+                          .translationZ(on ? dp(c, 14) : 0).setDuration(120);
+                      t.setAlpha(on ? 1 : 0);
+                      if (on) v.post(() -> {
+                          View grid = (View) v.getParent();
+                          if (grid == null) return;
+                          ((ScrollView) grid.getParent().getParent()).smoothScrollTo(0,
+                              grid.getId() == 1 ? 0 : Math.max(0, grid.getTop() + v.getTop() - dp(c, 200)));
+                      });
+                  });
+                  SharedPreferences hidden = c.getSharedPreferences("hidden", 0);
+                  if (editing && hidden.getBoolean(key, false)) img.setAlpha(0.25f);
+                  boolean[] moving = {false};
+                  box.setOnClickListener(v -> {
+                      if (moving[0]) { moving[0] = false; t.setText(name); return; }
+                      if (key.equals("edit")) { editing = !editing; redraw(c); return; }
+                      if (editing && order != null) {
+                          boolean hide = !hidden.getBoolean(key, false);
+                          hidden.edit().putBoolean(key, hide).apply();
+                          img.setAlpha(hide ? 0.25f : 1f);
+                          return;
+                      }
+                      HomeService.paused = key.equals("amazon");
+                      open(c, i);
+                      HomeService.leaving(i);
+                  });
+                  box.setOnKeyListener((v, code, e) -> {
+                      if (!moving[0]) return false;
+                      if (code == KeyEvent.KEYCODE_BACK) { moving[0] = false; t.setText(name); return true; }
+                      int step = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1
+                          : code == KeyEvent.KEYCODE_DPAD_UP ? -5 : code == KeyEvent.KEYCODE_DPAD_DOWN ? 5 : 0;
+                      if (step == 0) return false;
+                      if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                          // Count in visible places, so hidden apps are stepped over
+                          List<String> shown = new ArrayList<>(order);
+                          if (!editing) shown.removeIf(p -> hidden.getBoolean(p, false));
+                          int to = Math.max(0, Math.min(shown.size() - 1, shown.indexOf(key) + step));
+                          int target = order.indexOf(shown.get(to));
+                          order.remove(key);
+                          order.add(target, key);
+                          c.getSharedPreferences("layout", 0).edit().putString("order", String.join(",", order)).apply();
+                          place.run();
+                          v.requestFocus();
+                      }
+                      return true;
+                  });
+                  box.setOnLongClickListener(v -> {
+                      if (order == null || moving[0]) return true;
+                      dismiss();
+                      menu = new AlertDialog.Builder(c, android.R.style.Theme_Material_Dialog_Alert).setTitle(name)
+                          .setItems(new String[]{"Move", hidden.getBoolean(key, false) ? "Unhide" : "Hide"}, (d, which) -> {
+                              if (which == 0) {
+                                  moving[0] = true;
+                                  t.setText("\u25C0 Move \u25B6");
+                                  v.requestFocus();
+                              } else {
+                                  hidden.edit().putBoolean(key, !hidden.getBoolean(key, false)).apply();
+                                  redraw(c);
+                              }
+                          }).create();
+                      if (c instanceof HomeService)
+                          menu.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);
+                      menu.show();
+                      return true;
+                  });
+                  return box;
               }
 
               static void redraw(Context c) {
@@ -360,6 +469,7 @@ jobs:
               }
 
               void hide() {
+                  Launcher.dismiss();
                   handler.removeCallbacks(hider);
                   target = null;
                   if (!showing) return;
