@@ -1,0 +1,411 @@
+name: Build launcher
+on: [workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create signing key once
+        run: |
+          [ -f key.jks ] && exit 0
+          keytool -genkeypair -keystore key.jks -storepass android -keypass android -alias k -keyalg RSA -validity 10000 -dname CN=CubeHome
+          git config user.name build && git config user.email build@users.noreply.github.com
+          git add -f key.jks && git commit -m "Add signing key" && git push
+      - name: Write source
+        run: |
+          J=app/src/main/java/home/cube
+          mkdir -p $J app/src/main/res/drawable app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'home.cube'
+              compileSdk 34
+              defaultConfig { applicationId 'home.cube'; minSdk 28; targetSdk 28
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '2.0' }
+              signingConfigs { debug { storeFile rootProject.file('key.jks'); storePassword 'android'; keyAlias 'k'; keyPassword 'android' } }
+              lint { checkReleaseBuilds false; abortOnError false }
+          }
+          EOF
+          cat > app/src/main/res/drawable/banner.xml <<'EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="#3B2A78"/><size android:width="320dp" android:height="180dp"/>
+          </shape>
+          EOF
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:notificationTimeout="0"/>
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_LOGS"/>
+              <uses-feature android:name="android.software.leanback" android:required="false"/>
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+              <application android:label="Cube Home" android:icon="@drawable/banner" android:banner="@drawable/banner">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+                      android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".HomeService" android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/service"/>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package home.cube;
+          public class MainActivity extends android.app.Activity {
+              @Override protected void onResume() {
+                  super.onResume();
+                  HomeService.paused = false;
+                  if (HomeService.self != null) { HomeService.self.show(); finish(); }
+                  else setContentView(Launcher.build(this));
+              }
+          }
+          EOF
+          cat > $J/Launcher.java <<'EOF'
+          package home.cube;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.os.SystemClock;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          class Launcher {
+              static Drawable paper;
+              static boolean editing;
+              static int dp(Context c, int v) { return (int) (v * c.getResources().getDisplayMetrics().density); }
+
+              // An alarm launch skips the pause Android adds after Home
+              static void open(Context c, Intent i) {
+                  PendingIntent pi = PendingIntent.getActivity(c, (int) SystemClock.uptimeMillis(), i,
+                      PendingIntent.FLAG_ONE_SHOT | PendingIntent.FLAG_IMMUTABLE);
+                  c.getSystemService(AlarmManager.class).setExactAndAllowWhileIdle(
+                      AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime(), pi);
+              }
+
+              // Wallpaper is drawn once, small, and stretched: soft and cheap
+              static Drawable wallpaper(Context c) {
+                  if (paper != null) return paper;
+                  Bitmap b = Bitmap.createBitmap(480, 270, Bitmap.Config.ARGB_8888);
+                  Canvas cv = new Canvas(b);
+                  cv.drawColor(0xFF05050A);
+                  int[][] glow = {{40, 250, 260, 0x883A1C8C}, {300, 300, 230, 0x77A8327A},
+                                  {450, 60, 240, 0x66135E8A}, {190, 110, 170, 0x33402A90}};
+                  Paint p = new Paint(Paint.DITHER_FLAG);
+                  for (int[] g : glow) {
+                      p.setShader(new RadialGradient(g[0], g[1], g[2], g[3], g[3] & 0xFFFFFF, Shader.TileMode.CLAMP));
+                      cv.drawRect(0, 0, 480, 270, p);
+                  }
+                  return paper = new BitmapDrawable(c.getResources(), b);
+              }
+
+              static GradientDrawable round(Context c, int color, int radius) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(dp(c, radius));
+                  return d;
+              }
+
+              static View build(Context c) {
+                  PackageManager pm = c.getPackageManager();
+                  SharedPreferences pins = c.getSharedPreferences("pins", 0);
+                  Map<String, Intent> apps = new HashMap<>();
+                  Map<String, String> names = new HashMap<>();
+                  Map<String, Drawable> art = new HashMap<>();
+                  Set<String> wide = new HashSet<>();
+                  for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER})
+                      for (ResolveInfo r : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(cat), 0)) {
+                          String p = r.activityInfo.packageName;
+                          if (p.equals(c.getPackageName()) || apps.containsKey(p)) continue;
+                          apps.put(p, new Intent(Intent.ACTION_MAIN).addCategory(cat)
+                              .setClassName(p, r.activityInfo.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                          names.put(p, r.loadLabel(pm).toString());
+                          Drawable banner = r.activityInfo.loadBanner(pm);
+                          if (banner != null) wide.add(p);
+                          art.put(p, banner != null ? banner : r.activityInfo.loadIcon(pm));
+                      }
+                  List<String> order = new ArrayList<>(apps.keySet());
+                  order.sort((a, b) -> names.get(a).compareToIgnoreCase(names.get(b)));
+                  List<String> top = new ArrayList<>();
+                  SharedPreferences hidden = c.getSharedPreferences("hidden", 0);
+                  if (!editing) order.removeIf(p -> hidden.getBoolean(p, false));
+                  for (String p : order) if (pins.getBoolean(p, false) && top.size() < 5) top.add(p);
+                  if (top.isEmpty()) top.addAll(order.subList(0, Math.min(5, order.size())));
+                  order.removeAll(top);
+
+                  apps.put("settings", new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      .setClassName("com.amazon.tv.launcher", "com.amazon.tv.launcher.ui.MainSettingsActivity"));
+                  names.put("settings", "Settings");
+                  art.put("settings", c.getDrawable(android.R.drawable.ic_menu_preferences));
+                  apps.put("amazon", new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                      .setPackage("com.amazon.tv.launcher").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  names.put("amazon", "Amazon Home");
+                  art.put("amazon", c.getDrawable(android.R.drawable.ic_menu_view));
+                  order.add("settings");
+                  order.add("amazon");
+                  apps.put("edit", new Intent());
+                  names.put("edit", editing ? "Done" : "Edit apps");
+                  art.put("edit", c.getDrawable(android.R.drawable.ic_menu_edit));
+                  order.add("edit");
+
+                  ScrollView scroll = new ScrollView(c);
+                  scroll.setBackground(wallpaper(c));
+                  scroll.setVerticalScrollBarEnabled(false);
+                  LinearLayout page = new LinearLayout(c);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(dp(c, 40), dp(c, 24), dp(c, 40), dp(c, 40));
+                  page.setClipChildren(false);
+                  TextClock clock = new TextClock(c);
+                  clock.setFormat12Hour("h:mm a");
+                  clock.setFormat24Hour("HH:mm");
+                  clock.setTextSize(18);
+                  clock.setTextColor(0xCCFFFFFF);
+                  
+                  TextClock date = new TextClock(c);
+                  date.setFormat12Hour("EEEE d MMMM");
+                  date.setFormat24Hour("EEEE d MMMM");
+                  date.setTextSize(18);
+                  date.setTextColor(0xCCFFFFFF);
+                  LinearLayout bar = new LinearLayout(c);
+                  bar.addView(date, new LinearLayout.LayoutParams(0, -2, 1));
+                  bar.addView(clock, new LinearLayout.LayoutParams(-2, -2));
+                  page.addView(bar, new LinearLayout.LayoutParams(-1, dp(c, 360), 0));
+                  GridLayout dock = grid(c);
+                  dock.setId(1);
+                  dock.setBackground(round(c, 0x22FFFFFF, 20));
+                  dock.setPadding(0, dp(c, 10), 0, 0);
+                  page.addView(dock, new LinearLayout.LayoutParams(-1, -2));
+                  GridLayout rest = grid(c);
+                  rest.setPadding(0, dp(c, 36), 0, 0);
+                  page.addView(rest);
+                  scroll.addView(page);
+
+                  for (String p : top) tile(c, dock, p, names.get(p), art.get(p), wide.contains(p), apps.get(p));
+                  for (String p : order) tile(c, rest, p, names.get(p), art.get(p), wide.contains(p), apps.get(p));
+                  return scroll;
+              }
+
+              static void redraw(Context c) {
+                  if (HomeService.self != null) HomeService.self.refresh();
+                  else if (c instanceof Activity) ((Activity) c).setContentView(build(c));
+              }
+
+              static GridLayout grid(Context c) {
+                  GridLayout g = new GridLayout(c);
+                  g.setColumnCount(5);
+                  g.setClipChildren(false);
+                  g.setClipToPadding(false);
+                  return g;
+              }
+
+              static void tile(Context c, GridLayout grid, String key, String name, Drawable art, boolean wide, Intent i) {
+                  LinearLayout box = new LinearLayout(c);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setClipChildren(false);
+                  box.setFocusable(true);
+                  ImageView img = new ImageView(c);
+                  img.setBackground(round(c, 0xFF2A2A36, 12));
+                  img.setClipToOutline(true);
+                  img.setScaleType(wide ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER);
+                  if (!wide) img.setPadding(dp(c, 16), dp(c, 16), dp(c, 16), dp(c, 16));
+                  img.setImageDrawable(art);
+                  box.addView(img, new LinearLayout.LayoutParams(dp(c, 156), dp(c, 88)));
+                  TextView t = new TextView(c);
+                  t.setText(name);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(13);
+                  t.setSingleLine(true);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(0, dp(c, 8), 0, 0);
+                  t.setAlpha(0);
+                  box.addView(t, new LinearLayout.LayoutParams(dp(c, 156), -2));
+                  box.setOnFocusChangeListener((v, on) -> {
+                      img.animate().scaleX(on ? 1.12f : 1).scaleY(on ? 1.12f : 1)
+                          .translationZ(on ? dp(c, 14) : 0).setDuration(120);
+                      t.setAlpha(on ? 1 : 0);
+                      // Favourites sit at the bottom; lower rows glide up into view
+                      if (on) v.post(() -> ((ScrollView) grid.getParent().getParent()).smoothScrollTo(0,
+                          grid.getId() == 1 ? 0 : Math.max(0, grid.getTop() + v.getTop() - dp(c, 200))));
+                  });
+                  SharedPreferences hidden = c.getSharedPreferences("hidden", 0);
+                  if (editing && hidden.getBoolean(key, false)) img.setAlpha(0.25f);
+                  box.setOnClickListener(v -> {
+                      if (key.equals("edit")) { editing = !editing; redraw(c); return; }
+                      if (editing) {
+                          if (key.equals("settings") || key.equals("amazon")) return;
+                          boolean hide = !hidden.getBoolean(key, false);
+                          hidden.edit().putBoolean(key, hide).apply();
+                          img.setAlpha(hide ? 0.25f : 1f);
+                          return;
+                      }
+                      HomeService.paused = key.equals("amazon");
+                      open(c, i);
+                      HomeService.leaving(i);
+                  });
+                  box.setOnLongClickListener(v -> {
+                      SharedPreferences pins = c.getSharedPreferences("pins", 0);
+                      pins.edit().putBoolean(key, !pins.getBoolean(key, false)).apply();
+                      redraw(c);
+                      return true;
+                  });
+                  GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
+                  lp.setMargins(dp(c, 10), dp(c, 6), dp(c, 10), dp(c, 6));
+                  grid.addView(box, lp);
+              }
+          }
+          EOF
+          cat > $J/HomeService.java <<'EOF'
+          package home.cube;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.*;
+          import android.os.*;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import java.io.*;
+
+          public class HomeService extends AccessibilityService {
+              static final String AMAZON = "com.amazon.tv.launcher";
+              static HomeService self;
+              static boolean paused;
+              View view;
+              boolean showing;
+              volatile boolean alive;
+              long shownAt;
+              String target;
+              java.lang.Process log;
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final Runnable hider = this::hide;
+              final BroadcastReceiver receiver = new BroadcastReceiver() {
+                  @Override public void onReceive(Context c, Intent i) {
+                      String a = i.getAction();
+                      // Never sit on top of the screensaver: protects an OLED
+                      if (Intent.ACTION_DREAMING_STARTED.equals(a) || Intent.ACTION_SCREEN_OFF.equals(a)) hide();
+                      else if (Intent.ACTION_DREAMING_STOPPED.equals(a) || Intent.ACTION_SCREEN_ON.equals(a)) show();
+                      else refresh();
+                  }
+              };
+
+              @Override protected void onServiceConnected() {
+                  self = this;
+                  alive = true;
+                  view = Launcher.build(this);
+                  IntentFilter f = new IntentFilter();
+                  for (String a : new String[]{Intent.ACTION_DREAMING_STARTED, Intent.ACTION_DREAMING_STOPPED,
+                          Intent.ACTION_SCREEN_OFF, Intent.ACTION_SCREEN_ON}) f.addAction(a);
+                  registerReceiver(receiver, f);
+                  IntentFilter pkg = new IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+                  pkg.addAction(Intent.ACTION_PACKAGE_REMOVED);
+                  pkg.addDataScheme("package");
+                  registerReceiver(receiver, pkg);
+                  show();
+                  new Thread(this::watch).start();
+              }
+
+              // The system log shows the Home press before Amazon's screen loads
+              void watch() {
+                  android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+                  while (alive) {
+                      try {
+                          log = Runtime.getRuntime().exec(new String[]{"logcat", "-T", "1",
+                              "ActivityManager:I", "ActivityTaskManager:I", "*:S"});
+                          BufferedReader in = new BufferedReader(new InputStreamReader(log.getInputStream()));
+                          String line;
+                          while ((line = in.readLine()) != null)
+                              if (line.contains("START u0") && line.contains("android.intent.category.HOME")
+                                      && line.contains(AMAZON)) handler.postAtFrontOfQueue(this::show);
+                      } catch (IOException ignored) { }
+                      SystemClock.sleep(1000);
+                  }
+              }
+
+              void show() {
+                  if (paused || !alive) return;
+                  target = null;
+                  handler.removeCallbacks(hider);
+                  if (showing) return;
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(-1, -1,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_FULLSCREEN
+                      | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED, -1);
+                  lp.windowAnimations = 0;
+                  getSystemService(WindowManager.class).addView(view, lp);
+                  showing = true;
+                  shownAt = SystemClock.uptimeMillis();
+                  view.requestFocus();
+              }
+
+              void hide() {
+                  handler.removeCallbacks(hider);
+                  target = null;
+                  if (!showing) return;
+                  getSystemService(WindowManager.class).removeViewImmediate(view);
+                  showing = false;
+              }
+
+              void refresh() {
+                  boolean was = showing;
+                  hide();
+                  view = Launcher.build(this);
+                  if (was) show();
+              }
+
+              static void leaving(Intent i) {
+                  if (self == null) return;
+                  self.target = i.getComponent() != null ? i.getComponent().getPackageName() : i.getPackage();
+                  self.handler.postDelayed(self.hider, i.hasCategory(Intent.CATEGORY_HOME) ? 100 : 2500);
+              }
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+                  String p = String.valueOf(e.getPackageName());
+                  String c = String.valueOf(e.getClassName());
+                  boolean app = !p.equals(getPackageName()) && !p.equals(AMAZON)
+                      && (getPackageManager().getLeanbackLaunchIntentForPackage(p) != null
+                          || getPackageManager().getLaunchIntentForPackage(p) != null);
+                  if (app) paused = false;
+                  if (p.equals(target)) { handler.removeCallbacks(hider); handler.postDelayed(hider, 150); }
+                  else if (showing && app && SystemClock.uptimeMillis() - shownAt > 1500) hide(); // voice or remote app button
+                  else if (target == null && p.equals(AMAZON) && c.contains("HomeActivity")) show();
+              }
+
+              @Override public void onInterrupt() { }
+              @Override public boolean onUnbind(Intent i) {
+                  alive = false;
+                  hide();
+                  unregisterReceiver(receiver);
+                  if (log != null) log.destroy();
+                  self = null;
+                  return false;
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" app/build/outputs/apk/debug/app-debug.apk --repo "${{ github.repository }}" --title "Cube Home ${{ github.run_number }}"
