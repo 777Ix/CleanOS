@@ -32,7 +32,8 @@ jobs:
               namespace 'home.cube'
               compileSdk 34
               defaultConfig { applicationId 'home.cube'; minSdk 28; targetSdk 28
-                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '2.0' }
+                  versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int); versionName '2.0'
+                  resValue 'string', 'repo', System.getenv('GITHUB_REPOSITORY') ?: '' }
               signingConfigs { debug { storeFile rootProject.file('key.jks'); storePassword 'android'; keyAlias 'k'; keyPassword 'android' } }
               lint { checkReleaseBuilds false; abortOnError false }
           }
@@ -46,11 +47,15 @@ jobs:
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
               android:accessibilityEventTypes="typeWindowStateChanged"
               android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagRequestFilterKeyEvents"
+              android:canRequestFilterKeyEvents="true"
               android:notificationTimeout="0"/>
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.READ_LOGS"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
               <uses-feature android:name="android.software.leanback" android:required="false"/>
               <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
               <application android:label="Cube Home" android:icon="@drawable/banner" android:banner="@drawable/banner">
@@ -62,6 +67,7 @@ jobs:
                           <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <receiver android:name=".UpdateReceiver" android:exported="false"/>
                   <service android:name=".HomeService" android:exported="true"
                       android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
                       <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
@@ -77,7 +83,10 @@ jobs:
                   super.onResume();
                   HomeService.paused = false;
                   if (HomeService.self != null) { HomeService.self.show(); finish(); }
-                  else setContentView(Launcher.build(this));
+                  else {
+                      setContentView(Launcher.build(this));
+                      findViewById(1).requestFocus();
+                  }
               }
           }
           EOF
@@ -182,6 +191,21 @@ jobs:
                   LinearLayout bar = new LinearLayout(c);
                   bar.addView(date, new LinearLayout.LayoutParams(0, -2, 1));
                   bar.addView(clock, new LinearLayout.LayoutParams(-2, -2));
+                  TextView gear = new TextView(c);
+                  Updater.button = gear;
+                  Updater.label(c);
+                  gear.setTextColor(Color.WHITE);
+                  gear.setTextSize(15);
+                  gear.setFocusable(true);
+                  gear.setPadding(dp(c, 12), dp(c, 3), dp(c, 12), dp(c, 3));
+                  gear.setOnFocusChangeListener((v, on) -> {
+                      v.setBackground(on ? round(c, 0x55FFFFFF, 16) : null);
+                      if (on) v.post(() -> scroll.smoothScrollTo(0, 0));
+                  });
+                  gear.setOnClickListener(v -> settings(c));
+                  LinearLayout.LayoutParams side = new LinearLayout.LayoutParams(-2, -2);
+                  side.leftMargin = dp(c, 14);
+                  bar.addView(gear, side);
                   page.addView(bar, new LinearLayout.LayoutParams(-1, dp(c, 360), 0));
                   GridLayout dock = grid(c);
                   dock.setId(1);
@@ -212,14 +236,8 @@ jobs:
                       boxes.put(p, tile(c, p, r.loadLabel(pm).toString(),
                           banner != null ? banner : r.activityInfo.loadIcon(pm), banner != null, i, order, place));
                   }
-                  fixed.add(tile(c, "settings", "Settings", c.getDrawable(android.R.drawable.ic_menu_preferences), false,
-                      new Intent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                          .setClassName(HomeService.AMAZON, HomeService.AMAZON + ".ui.MainSettingsActivity"), null, place));
-                  fixed.add(tile(c, "amazon", "Amazon Home", c.getDrawable(android.R.drawable.ic_menu_view), false,
-                      new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                          .setPackage(HomeService.AMAZON).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), null, place));
-                  fixed.add(tile(c, "edit", editing ? "Done" : "Hidden apps",
-                      c.getDrawable(android.R.drawable.ic_menu_edit), false, new Intent(), null, place));
+                          if (editing) fixed.add(tile(c, "edit", "Done", c.getDrawable(android.R.drawable.ic_menu_edit),
+                      false, new Intent(), null, place));
                   place.run();
                   return scroll;
               }
@@ -318,6 +336,16 @@ jobs:
                   return box;
               }
 
+              static void show(Context c, AlertDialog.Builder b) {
+                  dismiss();
+                  menu = b.create();
+                  if (c instanceof HomeService)
+                      menu.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY);
+                  menu.show();
+              }
+
+              static void settings(Context c) { Panel.open(c); }
+
               static void redraw(Context c) {
                   if (HomeService.self != null) HomeService.self.refresh();
                   else if (c instanceof Activity) ((Activity) c).setContentView(build(c));
@@ -414,7 +442,7 @@ jobs:
                       String a = i.getAction();
                       // Never sit on top of the screensaver: protects an OLED
                       if (Intent.ACTION_DREAMING_STARTED.equals(a) || Intent.ACTION_SCREEN_OFF.equals(a)) hide();
-                      else if (Intent.ACTION_DREAMING_STOPPED.equals(a) || Intent.ACTION_SCREEN_ON.equals(a)) show();
+                      else if (Intent.ACTION_DREAMING_STOPPED.equals(a) || Intent.ACTION_SCREEN_ON.equals(a)) home();
                       else refresh();
                   }
               };
@@ -431,7 +459,7 @@ jobs:
                   pkg.addAction(Intent.ACTION_PACKAGE_REMOVED);
                   pkg.addDataScheme("package");
                   registerReceiver(receiver, pkg);
-                  show();
+                  home();
                   new Thread(this::watch).start();
               }
 
@@ -446,10 +474,20 @@ jobs:
                           String line;
                           while ((line = in.readLine()) != null)
                               if (line.contains("START u0") && line.contains("android.intent.category.HOME")
-                                      && line.contains(AMAZON)) handler.postAtFrontOfQueue(this::show);
+                                      && line.contains(AMAZON)) {
+                                  if (Panel.on(this, "instant")) handler.postAtFrontOfQueue(this::home);
+                              }
                       } catch (IOException ignored) { }
                       SystemClock.sleep(1000);
                   }
+              }
+
+              void home() {
+                  if (Panel.on(this, "redirect")) show();
+              }
+
+              @Override protected boolean onKeyEvent(android.view.KeyEvent e) {
+                  return Panel.key(this, e);
               }
 
               void show() {
@@ -465,7 +503,8 @@ jobs:
                   getSystemService(WindowManager.class).addView(view, lp);
                   showing = true;
                   shownAt = SystemClock.uptimeMillis();
-                  view.requestFocus();
+                  view.findViewById(1).requestFocus();
+                  Updater.check(this, false);
               }
 
               void hide() {
@@ -499,7 +538,7 @@ jobs:
                   if (app) paused = false;
                   if (p.equals(target)) { handler.removeCallbacks(hider); handler.postDelayed(hider, 150); }
                   else if (showing && app && SystemClock.uptimeMillis() - shownAt > 1500) hide(); // voice or remote app button
-                  else if (target == null && p.equals(AMAZON) && c.contains("HomeActivity")) show();
+                  else if (target == null && p.equals(AMAZON) && c.contains("HomeActivity")) home();
               }
 
               @Override public void onInterrupt() { }
@@ -510,6 +549,266 @@ jobs:
                   if (log != null) log.destroy();
                   self = null;
                   return false;
+              }
+          }
+          EOF
+          cat > $J/Updater.java <<'EOF'
+          package home.cube;
+
+          import android.app.PendingIntent;
+          import android.content.*;
+          import android.content.pm.PackageInstaller;
+          import android.os.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import org.json.JSONObject;
+
+          class Updater {
+              static int latest;
+              static long checked;
+              static boolean busy;
+              static TextView button;
+              static final Handler main = new Handler(Looper.getMainLooper());
+
+              static int version(Context c) {
+                  try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode; }
+                  catch (Exception e) { return 0; }
+              }
+
+              static void label(Context c) {
+                  if (button != null) button.setText(latest > version(c) ? "\u2699  Update available" : "\u2699  Settings");
+              }
+
+              static void say(Context c, String text) {
+                  main.post(() -> Toast.makeText(c.getApplicationContext(), text, Toast.LENGTH_LONG).show());
+              }
+
+              static InputStream get(String url) throws IOException {
+                  HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
+                  h.setConnectTimeout(10000);
+                  h.setReadTimeout(20000);
+                  return h.getInputStream();
+              }
+
+              // At most every 6 hours unless asked for
+              static void check(Context c, boolean asked) {
+                  if (!asked && checked != 0 && SystemClock.elapsedRealtime() - checked < 21600000) return;
+                  checked = SystemClock.elapsedRealtime();
+                  new Thread(() -> {
+                      try (InputStream in = get("https://api.github.com/repos/" + c.getString(R.string.repo) + "/releases/latest");
+                           BufferedReader r = new BufferedReader(new InputStreamReader(in))) {
+                          StringBuilder json = new StringBuilder();
+                          String line;
+                          while ((line = r.readLine()) != null) json.append(line);
+                          latest = Integer.parseInt(new JSONObject(json.toString()).getString("tag_name").substring(1));
+                          main.post(() -> label(c));
+                          if (asked) say(c, latest > version(c) ? "Update " + latest + " is available. Open Settings to install." : "You're up to date.");
+                      } catch (Exception e) {
+                          checked = 0;
+                          if (asked) say(c, "Couldn't check for updates.");
+                      }
+                  }).start();
+              }
+
+              static void install(Context c) {
+                  if (busy) return;
+                  busy = true;
+                  say(c, "Downloading update\u2026");
+                  new Thread(() -> {
+                      try {
+                          PackageInstaller installer = c.getPackageManager().getPackageInstaller();
+                          int id = installer.createSession(new PackageInstaller.SessionParams(
+                              PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+                          try (PackageInstaller.Session session = installer.openSession(id)) {
+                              try (InputStream in = get("https://github.com/" + c.getString(R.string.repo)
+                                       + "/releases/latest/download/app-debug.apk");
+                                   OutputStream out = session.openWrite("apk", 0, -1)) {
+                                  byte[] buffer = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buffer)) > 0) out.write(buffer, 0, n);
+                                  session.fsync(out);
+                              }
+                              session.commit(PendingIntent.getBroadcast(c, id, new Intent(c, UpdateReceiver.class),
+                                  PendingIntent.FLAG_UPDATE_CURRENT).getIntentSender());
+                          }
+                      } catch (Exception e) {
+                          say(c, "Update failed: " + e.getMessage());
+                      }
+                      busy = false;
+                  }).start();
+              }
+          }
+          EOF
+          cat > $J/UpdateReceiver.java <<'EOF'
+          package home.cube;
+
+          import android.content.*;
+          import android.content.pm.PackageInstaller;
+
+          public class UpdateReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent i) {
+                  int status = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1);
+                  if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                      // Get our screen out of the way so the install prompt can be seen
+                      if (HomeService.self != null) HomeService.self.hide();
+                      Intent confirm = i.getParcelableExtra(Intent.EXTRA_INTENT);
+                      Launcher.open(c, confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } else if (status != PackageInstaller.STATUS_SUCCESS)
+                      Updater.say(c, "Update not installed: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE));
+              }
+          }
+          EOF
+          cat > $J/Panel.java <<'EOF'
+          package home.cube;
+
+          import android.app.AlertDialog;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.Color;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          class Panel {
+              static boolean learning;
+
+              static boolean on(Context c, String name) {
+                  return c.getSharedPreferences("set", 0).getBoolean(name, true);
+              }
+
+              static AlertDialog.Builder dialog(Context c) {
+                  return new AlertDialog.Builder(c, android.R.style.Theme_Material_Dialog_Alert);
+              }
+
+              static TextView row(Context c, LinearLayout list, String name, String value, Runnable action) {
+                  LinearLayout row = new LinearLayout(c);
+                  row.setFocusable(true);
+                  row.setPadding(Launcher.dp(c, 16), Launcher.dp(c, 9), Launcher.dp(c, 16), Launcher.dp(c, 9));
+                  TextView left = new TextView(c), right = new TextView(c);
+                  left.setText(name);
+                  right.setText(value);
+                  for (TextView t : new TextView[]{left, right}) {
+                      t.setTextSize(16);
+                      t.setTextColor(Color.WHITE);
+                  }
+                  row.addView(left, new LinearLayout.LayoutParams(0, -2, 1));
+                  row.addView(right);
+                  row.setOnFocusChangeListener((v, has) -> {
+                      v.setBackground(has ? Launcher.round(c, 0xFFF2F2F7, 12) : null);
+                      left.setTextColor(has ? Color.BLACK : Color.WHITE);
+                      right.setTextColor(has ? 0xFF555560 : Color.WHITE);
+                      v.animate().scaleX(has ? 1.03f : 1).scaleY(has ? 1.03f : 1).setDuration(100);
+                  });
+                  row.setOnClickListener(v -> action.run());
+                  list.addView(row);
+                  return right;
+              }
+
+              static void toggle(Context c, LinearLayout list, String label, String name) {
+                  TextView[] value = new TextView[1];
+                  value[0] = row(c, list, label, on(c, name) ? "On" : "Off", () -> {
+                      boolean now = !on(c, name);
+                      c.getSharedPreferences("set", 0).edit().putBoolean(name, now).apply();
+                      value[0].setText(now ? "On" : "Off");
+                  });
+              }
+
+              static void open(Context c) {
+                  LinearLayout list = new LinearLayout(c);
+                  list.setOrientation(LinearLayout.VERTICAL);
+                  list.setPadding(Launcher.dp(c, 20), Launcher.dp(c, 16), Launcher.dp(c, 20), Launcher.dp(c, 16));
+                  toggle(c, list, "Redirect Home button", "redirect");
+                  toggle(c, list, "Instant Home", "instant");
+                  int set = c.getSharedPreferences("keys", 0).getAll().size();
+                  row(c, list, "Remote buttons", set + " set", () -> learn(c));
+                  boolean newer = Updater.latest > Updater.version(c);
+                  row(c, list, "Software update", newer ? "Install " + Updater.latest : "Version " + Updater.version(c), () -> {
+                      if (Updater.latest > Updater.version(c)) Updater.install(c);
+                      else Updater.check(c, true);
+                  });
+                  row(c, list, "Show or hide apps", "", () -> {
+                      Launcher.dismiss();
+                      Launcher.editing = true;
+                      Launcher.redraw(c);
+                  });
+                  row(c, list, "Fire TV settings", "", () -> go(c, new Intent().setClassName(HomeService.AMAZON,
+                      HomeService.AMAZON + ".ui.MainSettingsActivity"), false));
+                  row(c, list, "Amazon Home", "", () -> go(c, new Intent(Intent.ACTION_MAIN)
+                      .addCategory(Intent.CATEGORY_HOME).setPackage(HomeService.AMAZON), true));
+                  row(c, list, "Done", "", Launcher::dismiss);
+                  ScrollView scroll = new ScrollView(c);
+                  scroll.addView(list);
+                  Launcher.show(c, dialog(c).setTitle("Settings").setView(scroll));
+              }
+
+              static void go(Context c, Intent i, boolean pause) {
+                  Launcher.dismiss();
+                  HomeService.paused = pause;
+                  Launcher.open(c, i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  HomeService.leaving(i);
+              }
+
+              static void learn(Context c) {
+                  if (HomeService.self == null) {
+                      Toast.makeText(c, "Turn on the accessibility service first", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  Launcher.show(c, dialog(c).setTitle("Remote buttons")
+                      .setMessage("Press the button you want to change. Press Back to cancel."));
+                  Launcher.menu.setOnDismissListener(d -> learning = false);
+                  learning = true;
+              }
+
+              static boolean key(HomeService s, KeyEvent e) {
+                  int code = e.getKeyCode();
+                  // Never take over the buttons needed to get around
+                  if (code == KeyEvent.KEYCODE_HOME || code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ENTER
+                          || (code >= KeyEvent.KEYCODE_DPAD_UP && code <= KeyEvent.KEYCODE_DPAD_CENTER)) return false;
+                  boolean down = e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0;
+                  if (learning) {
+                      if (down) {
+                          learning = false;
+                          s.handler.post(() -> pick(s, code));
+                      }
+                      return true;
+                  }
+                  String target = s.getSharedPreferences("keys", 0).getString("k" + code, null);
+                  if (target == null) return false;
+                  if (down) {
+                      if (target.equals(s.getPackageName())) {
+                          paused();
+                          s.show();
+                      } else {
+                          PackageManager pm = s.getPackageManager();
+                          Intent i = pm.getLeanbackLaunchIntentForPackage(target);
+                          if (i == null) i = pm.getLaunchIntentForPackage(target);
+                          if (i == null) return false;
+                          go(s, i, false);
+                      }
+                  }
+                  return true;
+              }
+
+              static void paused() { HomeService.paused = false; }
+
+              static void pick(Context c, int code) {
+                  PackageManager pm = c.getPackageManager();
+                  Map<String, String> apps = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                  for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER})
+                      for (ResolveInfo r : pm.queryIntentActivities(new Intent(Intent.ACTION_MAIN).addCategory(cat), 0))
+                          if (!r.activityInfo.packageName.equals(c.getPackageName()))
+                              apps.put(r.loadLabel(pm).toString(), r.activityInfo.packageName);
+                  List<String> names = new ArrayList<>(apps.keySet());
+                  names.add(0, "Normal behaviour");
+                  names.add(1, "Cube Home");
+                  Launcher.show(c, dialog(c).setTitle("This button opens")
+                      .setItems(names.toArray(new String[0]), (d, which) -> {
+                          SharedPreferences.Editor edit = c.getSharedPreferences("keys", 0).edit();
+                          if (which == 0) edit.remove("k" + code);
+                          else edit.putString("k" + code, which == 1 ? c.getPackageName() : apps.get(names.get(which)));
+                          edit.apply();
+                      }));
               }
           }
           EOF
